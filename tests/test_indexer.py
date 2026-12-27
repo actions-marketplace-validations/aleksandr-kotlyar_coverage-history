@@ -124,25 +124,6 @@ case "$command_name" in
 esac
 """.replace("__FOREIGN_URL__", FOREIGN_URL)
 
-CURL_STUB = """\
-#!/bin/sh
-# Test double for curl: logs every call, writes a canned file, or fails like a connection
-# error whose message names the host.
-echo "$*" >> "$CURL_STUB_LOG"
-if [ -n "${CURL_STUB_FAIL:-}" ]; then
-  echo "curl: (7) Failed to connect to $CURL_STUB_HOST port 443 after 10 ms: Could not connect to server" >&2
-  exit 7
-fi
-previous=""
-for argument in "$@"; do
-  if [ "$previous" = "-o" ]; then
-    printf 'downloaded by the test double of curl\\n' > "$argument"
-  fi
-  previous="$argument"
-done
-"""
-
-
 def clean_env():
     return {k: v for k, v in os.environ.items() if not k.startswith("CI_") and not k.startswith("COVERAGE_")}
 
@@ -247,8 +228,14 @@ def read_index(path):
     return embedded_data(path.read_text(encoding="utf-8"))
 
 
-def read_json(path):
-    return json.loads(path.read_text(encoding="utf-8"))
+def legacy_manifest(pipeline_id, branch=BRANCH, coverage=84.32):
+    """A pre-dashboard manifests/runs/*.json record, independent of today's output."""
+    return {
+        "project": PROJECT, "service": "dsp", "branch": branch, "branch_key": s3.branch_key(branch),
+        "pipeline_id": pipeline_id, "run_key": f"{pipeline_id}-{SHORT_SHA}",
+        "commit_sha": SHA, "commit_short_sha": SHORT_SHA, "coverage": coverage,
+        "created_at": "2026-05-14T15:42:48+03:00",
+    }
 
 
 def read_lines(path):
@@ -484,14 +471,7 @@ class S3LayoutTest(WorkspaceTestCase):
         self.assertIn(f"{RUN_KEY}/html/index.html", summary)
         self.assertNotIn("diff-cover-", summary)
 
-    def test_first_run_creates_the_tree_of_the_ticket(self):
-        """The s3 layout publishes a run under branches/<branch-key>/<run-key>/.
-
-        Steps
-        1. Run the indexer for a first run of the branch.
-        Expected result: service index, branch page, latest link, run page, run summary,
-        and HTML report exist without separate history manifests.
-        """
+    def test_first_run_stores_only_the_report_under_the_run_key(self):
         workspace = publish_run(self.base, "first")
         public = workspace / "public"
         run_dir = public / "branches" / BRANCH_KEY / RUN_KEY
@@ -499,28 +479,18 @@ class S3LayoutTest(WorkspaceTestCase):
         self.assertTrue((public / "index.html").is_file())
         self.assertTrue((public / "branches" / BRANCH_KEY / "index.html").is_file())
         self.assertTrue((public / "branches" / BRANCH_KEY / "latest" / "index.html").is_file())
-        self.assertTrue((run_dir / "index.html").is_file())
-        self.assertTrue((run_dir / "coverage-summary.json").is_file())
+        self.assertEqual(list(run_dir.iterdir()), [run_dir / "html"])
         self.assertTrue((run_dir / "html" / "index.html").is_file())
         self.assertTrue((run_dir / "html" / "index.css").is_file())
         self.assertFalse((public / "manifests").exists())
         self.assertFalse((run_dir.parent / "runs").exists())
 
-    def test_run_metadata_describes_the_run(self):
-        """coverage-summary.json describes the individual run.
-
-        Steps
-        1. Run the indexer once.
-        2. Read the run metadata.
-        Expected result: project, service, branch, branch key, pipeline, commit, short sha,
-        created_at, coverage and report path describe this run.
-        """
+    def test_branch_index_keeps_run_metadata_without_separate_files(self):
         workspace = publish_run(self.base, "run")
-
-        record = read_json(workspace / "public/branches" / BRANCH_KEY / RUN_KEY / "coverage-summary.json")
-
-        self.assertEqual(record["project"], PROJECT)
-        self.assertEqual(record["service"], "dsp")
+        data = read_index(workspace / "public/branches" / BRANCH_KEY / "index.html")
+        self.assertEqual(data["project"], PROJECT)
+        self.assertEqual(data["service"], "dsp")
+        record = data["runs"][0]
         self.assertEqual(record["branch"], BRANCH)
         self.assertEqual(record["branch_key"], BRANCH_KEY)
         self.assertEqual(record["pipeline_id"], PIPELINE_ID)
@@ -529,7 +499,8 @@ class S3LayoutTest(WorkspaceTestCase):
         self.assertEqual(record["created_at"], "2026-05-14T15:42:48+03:00")
         self.assertEqual(record["coverage"], 84.32)
         self.assertEqual(record["run_key"], RUN_KEY)
-        self.assertEqual(record["report_path"], f"{SERVICE_ROOT}/branches/{BRANCH_KEY}/{RUN_KEY}/html/index.html")
+        self.assertTrue(record["has_report"])
+        self.assertFalse({"summary_path", "run_page_path", "report_path"} & record.keys())
         self.assertNotIn("pipeline_url", record)
         self.assertNotIn("commit_url", record)
         self.assertNotIn(LEAK, json.dumps(record))
@@ -613,7 +584,7 @@ class S3LayoutTest(WorkspaceTestCase):
         result = run_indexer(second, s3_env(pipeline_id="482992"))
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((second / "public" / "branches" / BRANCH_KEY / "482992-a1b2c3d4" / "index.html").is_file())
+        self.assertTrue((second / "public" / "branches" / BRANCH_KEY / "482992-a1b2c3d4/html/index.html").is_file())
         branch = read_index(second / "public" / "branches" / BRANCH_KEY / "index.html")
         self.assertEqual([run["run_key"] for run in branch["runs"]], ["482992-a1b2c3d4", RUN_KEY])
 
@@ -739,25 +710,18 @@ class S3LayoutTest(WorkspaceTestCase):
     def test_s3_pages_show_run_time_in_utc(self):
         public = publish_run(self.base, "run") / "public"
         branch = public / "branches" / BRANCH_KEY
-        for directory in (public, branch, branch / RUN_KEY):
+        for directory in (public, branch):
             page = (directory / "index.html").read_text(encoding="utf-8")
             self.assertIn("(UTC)</th>", page)
             self.assertIn("<td>2026-05-14 12:42:48</td>", page)
 
     def test_pages_link_to_each_other_with_relative_paths(self):
-        """Service index, branch page and run page are linked relative to their own location.
-
-        Steps
-        1. Run the indexer once.
-        2. Read the three pages.
-        Expected result: every link resolves inside the service tree of the bucket.
-        """
+        """Both dashboards link directly to the HTML report."""
         workspace = publish_run(self.base, "run")
         public = workspace / "public"
 
         service_page = (public / "index.html").read_text(encoding="utf-8")
         branch_page = (public / "branches" / BRANCH_KEY / "index.html").read_text(encoding="utf-8")
-        run_page = (public / "branches" / BRANCH_KEY / RUN_KEY / "index.html").read_text(encoding="utf-8")
 
         self.assertIn(f"href='branches/{BRANCH_KEY}/index.html'>{BRANCH}</a>", service_page)
         self.assertIn(f"<td>#{PIPELINE_ID}</td>", service_page)
@@ -772,9 +736,7 @@ class S3LayoutTest(WorkspaceTestCase):
         self.assertIn('href="latest/index.html">Latest report</a>', branch_page)
         self.assertIn(f"<td>#{PIPELINE_ID}</td>", branch_page)
         self.assertIn('href="../../index.html"', branch_page)
-        self.assertIn('href="html/index.html"', run_page)
-        self.assertIn('href="../index.html"', run_page)
-        self.assertIn('href="../../../index.html"', run_page)
+        self.assertIn(f"href='{RUN_KEY}/html/index.html'>84.32%</a>", branch_page)
 
     def test_merge_request_pipeline_publishes_under_the_source_branch(self):
         """COVERAGE_BRANCH names the branch when CI_COMMIT_REF_NAME is a merge request ref.
@@ -786,7 +748,7 @@ class S3LayoutTest(WorkspaceTestCase):
         """
         workspace = publish_run(self.base, "mr", CI_COMMIT_REF_NAME="refs/merge-requests/42/head", COVERAGE_BRANCH=BRANCH)
 
-        record = read_json(workspace / "public/branches" / BRANCH_KEY / RUN_KEY / "coverage-summary.json")
+        record = read_index(workspace / "public/branches" / BRANCH_KEY / "index.html")["runs"][0]
 
         self.assertEqual(record["branch"], BRANCH)
         self.assertEqual(record["branch_key"], BRANCH_KEY)
@@ -802,7 +764,7 @@ class S3LayoutTest(WorkspaceTestCase):
         workspace = publish_run(self.base, "amp", branch="feature/x & y")
 
         service_page = (workspace / "public" / "index.html").read_text(encoding="utf-8")
-        record = read_json(next((workspace / "public").glob(f"branches/*/{RUN_KEY}/coverage-summary.json")))
+        record = embedded_data(service_page)["branches"][0]
 
         self.assertIn(">feature/x &amp; y</a>", service_page)
         self.assertEqual(record["branch"], "feature/x & y")
@@ -820,13 +782,13 @@ class S3LayoutTest(WorkspaceTestCase):
         rows = read_index(second / "public/branches" / s3.branch_key(branch) / "index.html")["runs"]
         self.assertEqual([row["branch"] for row in rows], [branch, branch])
 
-    def test_pages_manifests_and_log_carry_no_url(self):
+    def test_pages_and_log_carry_no_url(self):
         """Nothing published and nothing printed names the code host or the report server.
 
         Steps
         1. Run the indexer with a CI_PROJECT_URL and a COVERAGE_REPORT_BASE_URL that are
         synthetic markers.
-        2. Read the pages, the manifests, the upload plan and the job log.
+        2. Read the pages, the embedded history, the upload plan and the job log.
         Expected result: no marker in any of them, pipeline and commit shown as text, the
         log naming the pages by their storage keys.
         """
@@ -838,24 +800,22 @@ class S3LayoutTest(WorkspaceTestCase):
         public = workspace / "public"
         service_page = (public / "index.html").read_text(encoding="utf-8")
         branch_page = (public / "branches" / BRANCH_KEY / "index.html").read_text(encoding="utf-8")
-        run_page = (public / "branches" / BRANCH_KEY / RUN_KEY / "index.html").read_text(encoding="utf-8")
-        run_metadata = (public / "branches" / BRANCH_KEY / RUN_KEY / "coverage-summary.json").read_text(encoding="utf-8")
         branch_manifest = json.dumps(embedded_data(branch_page))
         service_manifest = json.dumps(embedded_data(service_page))
         plan = "\n".join(read_plan(workspace))
         log = result.stdout + result.stderr
         self.assertNotIn(LEAK, service_page)
         self.assertNotIn(LEAK, branch_page)
-        self.assertNotIn(LEAK, run_page)
-        self.assertNotIn(LEAK, run_metadata)
+        self.assertNotIn(LEAK, (public / "branches" / BRANCH_KEY / "latest/index.html").read_text())
         self.assertNotIn(LEAK, branch_manifest)
         self.assertNotIn(LEAK, service_manifest)
         self.assertNotIn(LEAK, plan)
         self.assertNotIn(LEAK, log)
         self.assertIn(f"<td>{SHORT_SHA}</td>", service_page)
         self.assertIn(f"<td>#{PIPELINE_ID}</td>", service_page)
-        self.assertIn(f"<th>Pipeline</th><td>#{PIPELINE_ID}</td>", run_page)
-        self.assertIn(f"Coverage report page:  {SERVICE_ROOT}/branches/{BRANCH_KEY}/{RUN_KEY}/index.html", log)
+        self.assertIn(f"<td>#{PIPELINE_ID}</td>", branch_page)
+        self.assertNotIn("Coverage report page:", log)
+        self.assertIn(f"Coverage HTML report:  {SERVICE_ROOT}/branches/{BRANCH_KEY}/{RUN_KEY}/html/index.html", log)
         self.assertIn(f"Coverage service page: {SERVICE_ROOT}/index.html", log)
 
     def test_urls_of_earlier_run_metadata_are_not_published(self):
@@ -868,16 +828,14 @@ class S3LayoutTest(WorkspaceTestCase):
         Expected result: the branch index, the service index and the pages carry the
         earlier run without its URLs.
         """
-        earlier = publish_run(self.base, "earlier", pipeline_id="482990")
-        legacy_path = earlier / "public" / "branches" / BRANCH_KEY / "482990-a1b2c3d4/coverage-summary.json"
-        legacy = read_json(legacy_path)
+        legacy = legacy_manifest("482990")
         legacy["pipeline_url"] = f"{GITLAB_URL}/-/pipelines/482990"
         legacy["commit_url"] = f"{GITLAB_URL}/-/commit/{SHA}"
-        legacy_path.write_text(json.dumps(legacy), encoding="utf-8")
         workspace = make_workspace(self.base, "legacy")
         directory = workspace / ".coverage-state/manifests/runs"
         directory.mkdir(parents=True)
-        shutil.copy(legacy_path, directory / "482990-a1b2c3d4.json")
+        legacy_path = directory / "482990-a1b2c3d4.json"
+        legacy_path.write_text(json.dumps(legacy), encoding="utf-8")
 
         result = run_indexer(workspace, s3_env())
 
@@ -895,14 +853,32 @@ class S3LayoutTest(WorkspaceTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         public = workspace / "public"
         branch = public / "branches" / BRANCH_KEY
-        run = branch / RUN_KEY
-        self.assertIsNone(read_json(run / "coverage-summary.json")["report_path"])
-        for page in [public, branch, branch / "latest", run]:
+        self.assertFalse((branch / RUN_KEY).exists())
+        self.assertFalse(read_index(branch / "index.html")["runs"][0]["has_report"])
+        self.assertNotIn(RUN_KEY, "\n".join(read_plan(workspace)))
+        self.assertNotIn("Coverage HTML report:", result.stdout)
+        for page in [public, branch, branch / "latest"]:
             html = (page / "index.html").read_text()
             self.assertIn("84.32%", html)
             self.assertNotIn("html/index.html", html)
             self.assertNotIn("Latest report", html)
             self.assertNotIn("Open coverage report", html)
+
+    def test_diff_without_full_html_still_uploads_before_the_indexes(self):
+        previous = publish_run(self.base, "previous", pipeline_id="482990")
+        workspace = make_workspace(self.base, "diff-only")
+        seed_state(workspace, previous)
+        shutil.rmtree(workspace / S3_TARGET["html_dir"])
+        diff = workspace / "comparisons/482990"
+        diff.mkdir(parents=True)
+        (diff / "index.html").write_text("comparison")
+        targets = json.dumps([dict(S3_TARGET, diff_dir="comparisons")])
+        result = run_indexer(workspace, s3_env(COVERAGE_TARGETS=targets))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run = f"branches/{BRANCH_KEY}/{RUN_KEY}"
+        self.assertEqual(read_plan(workspace)[0], f"public/{run}/ {SERVICE_ROOT}/{run}/")
+        self.assertTrue((workspace / "public" / run / "diff/482990/index.html").is_file())
+        self.assertIn(f"{run}/diff/482990/index.html", (workspace / "public/index.html").read_text())
 
     def test_summary_without_lines_percent_fails_the_job(self):
         """A summary file in another format fails instead of publishing a run without coverage.
@@ -1025,11 +1001,12 @@ class PublishScriptTest(WorkspaceTestCase):
         self.assertEqual(len(lines), 1, result.stdout)
         return Path(lines[0][len(self.PLAN_LINE):])
 
-    def put_published_run(self, published_workspace, run_key):
+    def put_legacy_run(self, pipeline_id):
+        row = legacy_manifest(pipeline_id)
         objects = self.bucket / SERVICE_ROOT / "manifests" / "runs"
         objects.mkdir(parents=True)
         (self.bucket / SERVICE_ROOT / "index.html").write_text('<table id="summary-table"></table></body></html>')
-        shutil.copy(published_workspace / "public" / "branches" / BRANCH_KEY / run_key / "coverage-summary.json", objects / f"{run_key}.json")
+        (objects / f"{row['run_key']}.json").write_text(json.dumps(row))
 
     def test_previous_runs_are_downloaded_before_indexing(self):
         """publish_s3.sh reads the metadata of earlier runs and hands it to the indexer.
@@ -1040,8 +1017,7 @@ class PublishScriptTest(WorkspaceTestCase):
         Expected result: s5cmd downloads manifests/runs/ during migration, the indexer sees the old
         run.
         """
-        previous = publish_run(self.base, "previous", pipeline_id="482990")
-        self.put_published_run(previous, "482990-a1b2c3d4")
+        self.put_legacy_run("482990")
 
         result = self.run_publish(self.publish_env())
 
@@ -1154,8 +1130,7 @@ class PublishScriptTest(WorkspaceTestCase):
         Expected result: exit code 1, the log names the failed download with the exit code,
         no marker and no key, no plan and no upload.
         """
-        previous = publish_run(self.base, "previous", pipeline_id="482990")
-        self.put_published_run(previous, "482990-a1b2c3d4")
+        self.put_legacy_run("482990")
 
         result = self.run_publish(self.publish_env(S5CMD_STUB_FAIL_DOWNLOAD="1"))
 
@@ -1354,126 +1329,45 @@ class PublishScriptTest(WorkspaceTestCase):
         self.assertEqual(self.upload_calls()[-1], f"{self.S5CMD_FLAGS} cp --sp public/branches/{BRANCH_KEY}/latest/ s3://{BUCKET}/coverage/perf/dsp/branches/{BRANCH_KEY}/latest/")
 
 
-def template_script_block():
-    """The shell block of the first script step of the template, as the runner gets it."""
-    lines = TEMPLATE.read_text(encoding="utf-8").splitlines()
-    start = next(i for i, line in enumerate(lines) if line.strip() == "- |")
-    block = []
-    for line in lines[start + 1:]:
-        if line.strip() and not line.startswith("      "):
-            break
-        block.append(line[6:])
-    return "\n".join(block) + "\n"
+class ComponentImageTest(WorkspaceTestCase):
+    def test_components_default_to_the_matching_image_and_allow_overrides(self):
+        for name in ("pages", "s3"):
+            template = (REPO_ROOT / "templates" / f"{name}.yml").read_text()
+            with self.subTest(component=name):
+                self.assertIn("component: [sha]", template)
+                self.assertIn("default: registry.gitlab.com/aleksandr-kotlyar/coverage-history:$COVERAGE_HISTORY_SHA", template)
+                self.assertIn("COVERAGE_HISTORY_SHA: $[[ component.sha ]]", template)
+                self.assertIn("image: $[[ inputs.image ]]", template)
 
+    def test_publishers_do_not_download_code_or_require_api_credentials(self):
+        for path in (TEMPLATE, REPO_ROOT / "templates/pages.yml", REPO_ROOT / "templates/s3.yml"):
+            for value in ("indexer-project", "COVERAGE_INDEXER_REF", "CI_JOB_TOKEN", "CI_API_V4_URL", "curl"):
+                self.assertNotIn(value, path.read_text(), path)
 
-class TemplateScriptTest(unittest.TestCase):
-    API = f"https://gitlab.{LEAK}.example/api/v4"
-    PROJECT = f"{LEAK}-group%2Fcoverage-indexer"
-
-    def setUp(self):
-        self.base = Path(tempfile.mkdtemp(prefix="coverage-indexer-template-"))
-        self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
-        self.indexer_dir = self.base / "indexer"
-        bin_dir = self.base / "bin"
-        bin_dir.mkdir()
-        (bin_dir / "curl").write_text(CURL_STUB, encoding="utf-8")
-        (bin_dir / "curl").chmod(0o755)
-        self.log = self.base / "curl.log"
-        self.script = template_script_block()
-
-    def run_block(self, **overrides):
-        env = {
-            **clean_env(),
-            "PATH": f"{self.base / 'bin'}{os.pathsep}{os.environ['PATH']}",
-            "CI_JOB_TOKEN": f"token-{LEAK}",
-            "CI_API_V4_URL": self.API,
-            "COVERAGE_INDEXER_PROJECT": self.PROJECT,
-            "COVERAGE_INDEXER_REF": "v-test",
-            "COVERAGE_BUCKET": BUCKET,
-            "COVERAGE_INDEXER_DIR": str(self.indexer_dir),
-            "CURL_STUB_LOG": str(self.log),
-            "CURL_STUB_HOST": f"gitlab.{LEAK}.example",
-        }
-        env.update(overrides)
-        return subprocess.run(["sh", "-c", self.script], cwd=self.base, env=env, capture_output=True, text=True, check=False)
-
-    def test_downloads_sources_and_assets_without_naming_the_request(self):
-        """The download step fetches the Python modules, publisher and dashboard assets from one ref.
-
-        Steps
-        1. Run the shell block of the template with the test double of curl.
-        Expected result: exit code 0, all files are in place, curl got the API URL and the
-        token, the output of the job has no marker.
-        """
-        result = self.run_block()
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        files = [
-            "indexer.py", "inputs.py", "s3.py", "history.py", "render.py", "line_coverage.py", "diff_reports.py",
-            "scripts/publish_s3.sh", "assets/table-sort.js", "assets/style.css", "assets/s3.css",
-            "assets/theme.js", "assets/report.css", "assets/genhtml.css", "assets/gcovr.css",
-        ]
-        calls = read_lines(self.log)
-        self.assertEqual(len(calls), len(files))
-        for path, call in zip(files, calls):
-            self.assertTrue((self.indexer_dir / path).is_file(), path)
-            encoded = path.replace("/", "%2F")
-            self.assertIn(f"{self.API}/projects/{self.PROJECT}/repository/files/{encoded}/raw?ref=v-test", call)
-            self.assertIn(f"JOB-TOKEN: token-{LEAK}", call)
-        self.assertNotIn(LEAK, result.stdout)
-        self.assertNotIn(LEAK, result.stderr)
-
-    def test_s3_runs_with_only_the_files_downloaded_by_the_template(self):
-        """The S3 job can generate an upload plan without the Pages module.
-
-        Steps
-        1. Replace the files created by the curl stub with their repository contents.
-        2. Run the downloaded indexer on a synthetic report.
-        Expected result: the job creates a plan without importing code from the checkout.
-        """
-        download = self.run_block()
-        self.assertEqual(download.returncode, 0, download.stderr)
-        for path in self.indexer_dir.rglob("*"):
-            if path.is_file():
-                shutil.copyfile(REPO_ROOT / path.relative_to(self.indexer_dir), path)
+    def test_pages_uses_installed_command_and_isolates_the_site(self):
+        template = (REPO_ROOT / "templates/pages.yml").read_text()
+        script = template.split("  script:\n    - |\n")[1].split("  pages:\n")[0]
         workspace = make_workspace(self.base, "job")
-
-        result = subprocess.run(
-            [sys.executable, "-E", "-S", str(self.indexer_dir / "indexer.py")],
-            cwd=workspace, env={**clean_env(), **s3_env()}, capture_output=True, text=True,
-        )
-
+        (workspace / "public").mkdir()
+        (workspace / "public/unrelated").touch()
+        (self.base / "coverage-pages-indexer").symlink_to(INDEXER)
+        env = {**clean_env(), **ci_env(branch="refs/merge-requests/1/head"),
+               "PATH": f"{self.base}:{os.environ['PATH']}", "CI_MERGE_REQUEST_SOURCE_BRANCH_NAME": BRANCH,
+               "COVERAGE_LAYOUT": "pages", "COVERAGE_TARGETS": json.dumps([S3_TARGET])}
+        result = subprocess.run(["sh", "-c", script], cwd=workspace, env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((workspace / ".coverage-state" / "publish.paths").is_file())
+        site = workspace / ".coverage-site"
+        self.assertIn(BRANCH, (site / "dsp/index.html").read_text())
+        self.assertFalse((site / "unrelated").exists())
+        self.assertTrue((workspace / "public/unrelated").exists())
 
-    def test_failed_download_reports_the_reason_without_the_host(self):
-        """A connection error of curl names the host in its message, the job log does not.
-
-        Steps
-        1. Run the shell block while curl fails with exit code 7 and a message with the host.
-        Expected result: exit code 1, one error naming the file and the unreachable API, no
-        marker in the output, curl asked once.
-        """
-        result = self.run_block(CURL_STUB_FAIL="1")
-
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("ERROR: cannot download indexer.py from the indexer project: the API is not reachable", result.stderr)
-        self.assertNotIn(LEAK, result.stdout)
-        self.assertNotIn(LEAK, result.stderr)
-        self.assertEqual(len(read_lines(self.log)), 1)
-
-    def test_missing_variable_stops_before_the_first_request(self):
-        """The download step names the missing variable and makes no request.
-
-        Steps
-        1. Run the shell block without COVERAGE_BUCKET.
-        Expected result: exit code 1, an error about the variable, no call of curl.
-        """
-        result = self.run_block(COVERAGE_BUCKET="")
-
+    def test_s3_bundled_script_checks_credentials_before_publishing(self):
+        script = TEMPLATE.read_text().split("  script:\n    - ")[1]
+        env = {**clean_env(), "COVERAGE_INDEXER_DIR": str(REPO_ROOT)}
+        result = subprocess.run(["sh", "-c", script], cwd=self.base, env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stderr.strip(), "ERROR: COVERAGE_BUCKET is not set")
-        self.assertFalse(self.log.exists())
+        self.assertFalse((self.base / "public").exists())
 
 
 if __name__ == "__main__":
